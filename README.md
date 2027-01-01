@@ -1,50 +1,131 @@
 # olist-warehouse
 
-Analytics warehouse built on the Olist Brazilian E-Commerce dataset using PostgreSQL and dbt.
+End-to-end analytics warehouse built on the **Olist Brazilian E-Commerce** dataset using **PostgreSQL** and **dbt**, transforming 9 raw CSV files (~1.5M rows including 1M geolocation records) into a tested star schema with documented data-quality trade-offs and indexed query performance.
+
+## Goal
+
+Build a reproducible, production-style ELT pipeline that:
+- Ingests all 9 raw Olist CSVs idempotently into PostgreSQL (`raw`) as exact `TEXT` columns with zero silent type coercion.
+- Cleans, casts, deduplicates, and tests every table in dbt (`staging` views → `marts` star-schema tables).
+- Guarantees accurate revenue and delivery metrics (preventing review and payment fan-out) backed by automated tests, explicit documentation of known source-data flaws, and `EXPLAIN (ANALYZE, BUFFERS)` query tuning.
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    CSV["9 Olist CSVs (data/*.csv)"] --> PY["load_raw.py (Python + psycopg2 COPY)"]
+    PY --> RAW["PostgreSQL schema: raw (9 TEXT tables)"]
+    RAW --> STG["dbt staging (9 views: typed, trimmed, deduped)"]
+    STG --> MART["dbt marts (star schema: 4 dims + 1 fact table)"]
+    MART --> SQL["sql/business_questions.sql & explain_performance.sql"]
+    STG --> DOCS["dbt docs & lineage graph"]
+    MART --> DOCS
+```
+
+> **dbt docs lineage graph**: Run `cd olist_dbt && dbt docs serve` after `./run_pipeline.sh` to inspect the interactive DAG and column-level documentation. *(To embed a static screenshot here, save the lineage view as `docs/lineage.png` and link it below.)*
+
+## Stack
+
+- **Database**: PostgreSQL 18
+- **Ingestion**: Python 3.10+, `csv` (UTF-8-SIG), `psycopg2-binary==2.9.13` (`COPY ... FROM STDIN`)
+- **Transformation & Testing**: `dbt-core==1.12.8`, `dbt-postgres==1.11.0`, `dbt-labs/dbt_utils` (`1.4.2`)
+- **Pipeline Runner**: `run_pipeline.sh` (Git Bash on Windows, Bash on Linux/WSL)
+
+## How to Run
+
+### 1. Prerequisites
+- PostgreSQL running locally with an empty database named `olist`.
+- The 9 Olist CSV files placed in `data/` (gitignored).
+- Python 3.10+ and Bash (Git Bash on Windows, or WSL/macOS/Linux).
+
+### 2. Clone & Install Dependencies
+
+```bash
+git clone <repo-url> olist-warehouse
+cd olist-warehouse
+
+python -m venv .venv
+# Windows Git Bash:
+source .venv/Scripts/activate
+# macOS / Linux / WSL:
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+### 3. Configure dbt Profile & Credentials
+
+Create `~/.dbt/profiles.yml` (outside the repo — never commit credentials):
+
+```yaml
+olist_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('DB_HOST', 'localhost') }}"
+      user: "{{ env_var('DB_USER', 'postgres') }}"
+      password: "{{ env_var('DB_PASSWORD') }}"
+      port: "{{ env_var('DB_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('DB_NAME', 'olist') }}"
+      schema: public
+      threads: 4
+```
+
+Set `DB_PASSWORD` in your environment (or put it in a gitignored `.env` file loaded automatically by `run_pipeline.sh`):
+
+```bash
+export DB_PASSWORD="<your-postgres-password>"
+# Optional overrides:
+# export DB_HOST=localhost DB_PORT=5432 DB_NAME=olist DB_USER=postgres
+```
+
+### 4. Run the Full Pipeline
+
+```bash
+./run_pipeline.sh
+```
+
+This runs:
+1. `load_raw.py` — idempotently replaces all 9 `raw` tables as `TEXT`, verifies CSV vs. DB row counts, and spot-checks multiline accented reviews.
+2. `dbt deps` — installs `dbt-labs/dbt_utils`.
+3. `dbt build` — builds all 9 staging views + 5 mart tables and executes all 69 data tests.
+4. `dbt docs generate` — builds static catalog and lineage metadata.
+
+To browse interactive docs and lineage:
+
+```bash
+cd olist_dbt
+dbt docs serve
+```
 
 ## Project Structure
 
 ```text
 olist-warehouse/
-├── data/              # Raw CSV files (gitignored)
-├── load_raw.py        # Idempotent raw loader -> PostgreSQL schema `raw`
-├── olist_dbt/         # dbt project (`staging` views, `marts` tables)
-│   ├── models/staging/
-│   ├── models/marts/
-│   ├── macros/
-│   └── tests/
-├── sql/               # Business questions & EXPLAIN queries
-├── docs/              # Diagrams & screenshots
+├── data/                  # The 9 raw CSVs (gitignored)
+├── docs/                  # Diagrams & screenshots
+├── load_raw.py            # Idempotent CSV -> PostgreSQL raw loader
+├── olist_dbt/
+│   ├── dbt_project.yml
+│   ├── packages.yml
+│   ├── macros/            # generate_schema_name.sql
+│   ├── models/staging/    # 9 views + sources.yml + schema.yml
+│   ├── models/marts/      # 4 dims + fact_order_items + schema.yml
+│   └── tests/             # 2 error + 3 warn custom singular tests
+├── sql/
+│   ├── business_questions.sql
+│   └── explain_performance.sql
+├── requirements.txt
 ├── run_pipeline.sh
 └── README.md
 ```
 
-## Pipeline Layers
+## Data Model
 
-1. **`raw`** (loaded by `load_raw.py`): All 9 CSVs loaded unchanged with every column as `TEXT`. UTF-8 BOM on `product_category_name_translation.csv` is stripped on load via `utf-8-sig`.
-2. **`staging`** (`olist_dbt/models/staging/`): Views built by dbt. Every model casts data types, uses `snake_case` names, trims whitespace, and converts empty strings to `NULL` via `nullif(btrim(col), '')`. Zip code prefixes stay `TEXT` to preserve leading zeros.
-3. **`marts`** (`olist_dbt/models/marts/`): Dimensional/analytics tables (upcoming phase).
+### Staging Layer (`staging`, materialized as `VIEW`s)
 
-## Running the Pipeline
-
-Set PostgreSQL credentials via environment variables (do not hardcode passwords):
-
-```powershell
-$env:DB_HOST = "localhost"      # optional default
-$env:DB_PORT = "5432"           # optional default
-$env:DB_NAME = "olist"          # optional default
-$env:DB_USER = "postgres"       # optional default
-$env:DB_PASSWORD = "<password>" # required
-
-.\.venv\Scripts\python.exe load_raw.py
-Push-Location olist_dbt
-..\.venv\Scripts\dbt.exe deps
-..\.venv\Scripts\dbt.exe debug
-..\.venv\Scripts\dbt.exe build
-Pop-Location
-```
-
-## Staging Deduplication & Data Quality Rules
+Every staging model casts types, uses `snake_case` names, trims whitespace, and converts empty strings to `NULL` via `nullif(btrim(col), '')`. All `*_zip_code_prefix` columns stay `TEXT` to preserve leading zeros.
 
 | Staging Model | Raw Rows | Staging Rows | Notes |
 | :--- | ---: | ---: | :--- |
@@ -54,17 +135,11 @@ Pop-Location
 | `stg_customers` | 99,441 | 99,441 | Keeps both `customer_id` (per order) and `customer_unique_id` (96,096 distinct people). |
 | `stg_products` | 32,951 | 32,951 | Fixes raw typos `product_name_lenght` → `product_name_length` and `product_description_lenght` → `product_description_length`. |
 | `stg_sellers` | 3,095 | 3,095 | 1:1 on `seller_id`; zip prefix kept as `TEXT`. |
-| `stg_product_category_translation` | 71 | 71 | 1:1 Portuguese → English mapping. |
+| `stg_product_category_translation` | 71 | 71 | 1:1 Portuguese → English mapping (UTF-8 BOM stripped on raw load). |
 | `stg_order_reviews` | 99,224 | **98,673** | Deduplicated to 1 latest review per `order_id` (see rule below). |
 | `stg_geolocation` | 1,000,163 | **19,015** | Collapsed to 1 row per `geolocation_zip_code_prefix` (see rule below). |
 
-### Order Reviews Deduplication Rule (`stg_order_reviews`)
-
-In `raw.olist_order_reviews_dataset`:
-- **547 orders** have more than one review (**551** extra rows).
-- **814 duplicate `review_id` rows** repeat across different orders (`98,410` distinct `review_id` values vs. `99,224` total rows).
-
-To guarantee one review per order without double-counting in downstream joins, `stg_order_reviews` keeps the **latest review per `order_id`** using:
+**Order reviews deduplication rule (`stg_order_reviews`)**: In raw data, 547 orders have multiple reviews (551 extra rows) and 814 duplicate `review_id` rows span different orders. To prevent join fan-out, `stg_order_reviews` keeps the **latest review per `order_id`**:
 
 ```sql
 row_number() over (
@@ -76,21 +151,13 @@ row_number() over (
 ) as rn
 ```
 
-Only rows with `rn = 1` are retained (`99,224 → 98,673` rows). In the raw dataset there are 0 ties on `review_answer_timestamp` within multi-review orders; `review_creation_date` and `review_id` act as deterministic secondary tie-breakers.
+Only `rn = 1` is kept (`99,224 → 98,673`). There are 0 ties on `review_answer_timestamp` within multi-review orders; `review_creation_date` and `review_id` serve as deterministic tie-breakers.
 
-### Geolocation Collapse Rule (`stg_geolocation`)
+**Geolocation collapse rule (`stg_geolocation`)**: Collapses multiple GPS samples and variant city spellings per 5-digit zip prefix (`1,000,163 → 19,015`): `avg()` latitude/longitude across all rows for the prefix, plus the most frequent `(city, state)` pair (ties broken alphabetically).
 
-`raw.olist_geolocation_dataset` contains multiple lat/lng samples (and variant city/state spellings across 8,555 zip prefixes) per 5-digit zip code prefix. `stg_geolocation` collapses it to **one row per `geolocation_zip_code_prefix`** (`1,000,163 → 19,015` rows):
-- `geolocation_lat` / `geolocation_lng`: `avg()` across all rows for that zip prefix (outliers outside Brazil are kept un-filtered in staging).
-- `geolocation_city` / `geolocation_state`: most frequent `(city, state)` pair per zip prefix, breaking ties alphabetically ascending.
+### Marts Layer (`marts`, star schema `TABLE`s)
 
-### Known Dataset Quirks
-- `pc_gamer` and `portateis_cozinha_e_preparadores_de_alimentos` appear in `stg_products.product_category_name` but have no entry in `stg_product_category_translation`.
-- Raw geolocation coordinates include outliers outside Brazil (`lat` `-36.61` to `45.07`, `lng` `-101.47` to `121.11`).
-
-## Marts (Star Schema)
-
-All mart models are materialized as PostgreSQL `TABLE`s in schema `marts`, with surrogate keys generated via `dbt_utils.generate_surrogate_key`.
+Surrogate keys are generated with `dbt_utils.generate_surrogate_key`.
 
 | Mart Table | Rows | Grain |
 | :--- | ---: | :--- |
@@ -100,16 +167,20 @@ All mart models are materialized as PostgreSQL `TABLE`s in schema `marts`, with 
 | `dim_date` | 800 | One row per calendar day covering every purchase, delivered, and estimated delivery date (`2016-09-04` to `2018-11-12`). |
 | `fact_order_items` | 112,650 | One row per line item within an order (`order_id`, `order_item_id`). |
 
-### Mart Design Notes
-- **`dim_customers`**: 252 `customer_unique_id` values appear with more than one address across orders; `row_number()` keeps the latest order's zip/city/state so joins stay 1:1.
-- **`dim_products`**: `coalesce(english, portuguese, 'unknown')` handles 610 NULL categories (`'unknown'`) and 13 untranslated categories (`pc_gamer`: 3, `portateis_cozinha_e_preparadores_de_alimentos`: 10).
-- **`fact_order_items`**: Joins `stg_order_items` → `stg_orders` → `stg_customers` → `stg_order_reviews` (latest review per order) and joins `dim_date` on **purchase date only** (`purchase_date_key`). `delivery_delay_days > 0` indicates late delivery; `< 0` indicates early delivery.
-- **Why payments are excluded**: An order can have multiple payment rows, so joining `stg_order_payments` row-by-row to items would fan out rows and double-count revenue. Payments are intentionally omitted from `fact_order_items`.
-- **Business queries**: Run `sql/business_questions.sql` (uses `marts.*` tables only).
+**Design notes**:
+- `dim_customers` resolves 252 `customer_unique_id` values with multiple addresses by taking the latest order's location.
+- `dim_products` uses `coalesce(english, portuguese, 'unknown')` for 610 `NULL` categories and 13 untranslated categories (`pc_gamer`: 3, `portateis_cozinha_e_preparadores_de_alimentos`: 10).
+- `fact_order_items` joins `stg_order_items` → `stg_orders` → `stg_customers` → `stg_order_reviews` (latest review per order) and joins `dim_date` on **purchase date only** (`purchase_date_key`). `delivery_delay_days > 0` means late; `< 0` means early.
+- **Payments are intentionally excluded** from `fact_order_items`: an order can have multiple payment rows, so joining row-by-row would duplicate items and double-count revenue.
+- Business queries live in `sql/business_questions.sql` and read exclusively from `marts.*` (revenue by month, top 10 categories by revenue, average delivery days by customer state).
 
-## Known Data Issues
+## Tests & Known Data Issues
 
-Real-world quirks found in the Olist dataset and how this warehouse handles them. Verified against `information_schema.columns`: **zero** columns in `marts.*` reference `order_delivered_carrier_date` or `stg_order_payments`.
+`dbt build` runs **83 total nodes** (14 models + 69 tests) and completes cleanly with **`PASS=80 WARN=3 ERROR=0 SKIP=0`**.
+
+### Known Data Issues
+
+Verified against `information_schema.columns`: **zero** columns in `marts.*` reference `order_delivered_carrier_date` or `stg_order_payments`.
 
 | Issue | Plain-English Meaning | Count | What We Did | Impact on Marts |
 | :--- | :--- | ---: | :--- | :--- |
@@ -125,7 +196,7 @@ Real-world quirks found in the Olist dataset and how this warehouse handles them
 | Orders with zero items | Orders present in `stg_orders` with no matching rows in `stg_order_items`. | 775 orders | Excluded naturally from `fact_order_items` (line-item grain). | Expected by design; `fact_order_items` represents sold line items only. |
 | Missing geolocation for zip prefix | Customer or seller zip prefixes absent from `stg_geolocation`. | 269 customers / 7 sellers | Used `LEFT JOIN` to `stg_geolocation` in `dim_customers` and `dim_sellers`. | All dimension rows preserved; `lat`/`lng` are `NULL` for those rows. |
 
-## Custom Data Tests
+### Custom Data Tests
 
 Rule of thumb: **`error`** if a violation would corrupt mart metrics; **`warn`** if it is a known source-data flaw that does not affect reported mart metrics (and should not skip downstream models during `dbt build`).
 
@@ -137,15 +208,13 @@ Rule of thumb: **`error`** if a violation would corrupt mart metrics; **`warn`**
 | `warn_delivered_before_carrier` | `warn` | Catches 23 orders marked delivered before the recorded carrier handoff timestamp, and is `warn` because it is a known source-data flaw with no impact on `marts.*` (carrier date is unused). |
 | `warn_payment_value_non_positive` | `warn` | Catches 9 zero-value payment rows (6 `voucher` lines and 3 canceled `not_defined` orders), and is `warn` because payments are excluded from `fact_order_items` so no mart metric is affected. |
 
-### Verifying the Error Tests Can Fail (Flipped Conditions)
-
-Inverting both `error` test filters matches 100% of their in-scope rows, confirming neither test checks the wrong column nor mishandles `NULL`s:
-- `order_delivered_customer_date is not null and order_delivered_customer_date >= order_purchase_timestamp`: **96,476 / 96,476** non-null delivered orders (`2,965` NULLs properly ignored out of `99,441` total orders).
+**Flipped-condition check**: Inverting both `error` tests matches 100% of their in-scope rows, proving neither checks the wrong column nor mishandles `NULL`s:
+- `order_delivered_customer_date is not null and order_delivered_customer_date >= order_purchase_timestamp`: **96,476 / 96,476** non-null delivered orders (`2,965` NULLs ignored out of `99,441` total orders).
 - `price is not null and freight_value is not null and price >= 0 and freight_value >= 0`: **112,650 / 112,650** order items.
 
-## Performance Note (`EXPLAIN ANALYZE` + dbt-Managed Index)
+## Performance Note
 
-Benchmark query (saved with full raw plans in `sql/explain_performance.sql`): one active seller's items in November 2017 on `marts.fact_order_items` (`112,650` rows, `33 MB`), returning **117 rows (`0.10%` selectivity)**. Each timing below is the median of 3 warm runs after 1 warm-up run.
+Benchmark query (full raw plans saved in `sql/explain_performance.sql`): one active seller's items in November 2017 on `marts.fact_order_items` (`112,650` rows, `33 MB`), returning **117 rows (`0.10%` selectivity)**. Each timing is the median of 3 warm runs after 1 warm-up run.
 
 | Metric | Before (no index) | After (dbt B-tree index) | Change |
 | :--- | :--- | :--- | :--- |
@@ -156,3 +225,9 @@ Benchmark query (saved with full raw plans in `sql/explain_performance.sql`): on
 | **Index** | None | `btree (seller_key, order_purchase_timestamp)` (`6,848 kB`) | Managed by dbt |
 
 The composite B-tree index puts the equality predicate (`seller_key`) before the range predicate (`order_purchase_timestamp`), letting PostgreSQL jump directly to the 117 matching entries via a `Bitmap Index Scan` + `Bitmap Heap Scan` instead of scanning all 4,224 pages across parallel workers. It is declared in `olist_dbt/models/marts/fact_order_items.sql`'s `indexes` config rather than created manually, so dbt recreates it automatically every time the table is rebuilt. Even though ~24 ms is already fast on 112k rows (33 MB), cutting buffer reads by 97.5% prevents query latency from scaling linearly as a fact table grows into millions of rows — whereas full-table aggregations still rightly rely on a sequential scan.
+
+## Next Steps
+
+- **Orchestration (Airflow / Prefect)**: Schedule daily ingestion + `dbt build` + `dbt docs generate` with retries, SLA monitoring, and Slack/email alerts on `warn` or `error` tests.
+- **Incremental models**: Convert `fact_order_items` (and staging snapshots for mutable `order_status` updates) to dbt incremental models with lookback windows once data volume grows beyond full-refresh budgets.
+- **Cloud warehouse & CI/CD**: Port the dbt project to BigQuery, Snowflake, or DuckDB/MotherDuck with minimal SQL changes, add GitHub Actions CI running `dbt build --select state:modified+` on PRs, and publish a lightweight BI dashboard (Metabase / Looker Studio / Power BI) on top of `marts.*`.
