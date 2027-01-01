@@ -35,7 +35,7 @@ flowchart LR
 
 ### 1. Prerequisites
 - PostgreSQL running locally with an empty database named `olist`.
-- The 9 Olist CSV files placed in `data/` (gitignored).
+- The 9 Olist CSV files placed in `data/` (run `mkdir -p data` after cloning; CSVs are gitignored).
 - Python 3.10+ and Bash (Git Bash on Windows, or WSL/macOS/Linux).
 
 ### 2. Clone & Install Dependencies
