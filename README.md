@@ -26,7 +26,7 @@ Transform the 9 raw **Olist Brazilian E-Commerce** CSV files (`1,550,922` rows) 
 
 | Pillar | What It Guarantees |
 | :--- | :--- |
-| **Faithful Ingestion** | `load_raw.py` loads all 9 CSVs idempotently as `TEXT` via `COPY`, strips the UTF-8 BOM on category translations, verifies row counts, and preserves multiline accented reviews. |
+| **Faithful Ingestion** | `load_raw.py` loads all 9 CSVs idempotently as `TEXT` via `COPY` (atomic `TRUNCATE` reload keeps `staging` views intact on re-runs), strips the UTF-8 BOM on category translations, verifies row counts, and preserves multiline accented reviews. |
 | **Tested Star Schema** | 9 typed &amp; deduplicated `staging` views feed 4 dimensions + `fact_order_items` (`112,650` rows, zero fan-out) backed by **69 dbt tests** (`PASS=80 WARN=3 ERROR=0`). |
 | **Measured Performance** | dbt-managed composite B-tree index on `fact_order_items` cuts selective query latency from **24.270 ms to 0.096 ms** (~253x faster) and buffer reads by **97.5%**. |
 
@@ -132,6 +132,8 @@ export DB_PASSWORD="<your-postgres-password>"
 # Optional overrides: DB_HOST=localhost DB_PORT=5432 DB_NAME=olist DB_USER=postgres
 ```
 
+<sub><strong>WSL note:</strong> When running Windows <code>.venv/Scripts/*.exe</code> from WSL, <code>run_pipeline.sh</code> automatically forwards <code>DB_PASSWORD</code> (and any set <code>DB_*</code> vars) via <code>WSLENV</code>. For an already-open WSL shell, run <code>read -rsp "DB_PASSWORD: " DB_PASSWORD &amp;&amp; echo &amp;&amp; export DB_PASSWORD</code> and <code>export WSLENV="DB_PASSWORD${WSLENV:+:$WSLENV}"</code>.</sub>
+
 <details>
 <summary><strong>Create <code>~/.dbt/profiles.yml</code> (outside the repository)</strong></summary>
 
@@ -158,13 +160,32 @@ olist_dbt:
 ./run_pipeline.sh
 ```
 
-Executes four stages in sequence: **`load_raw.py`** (idempotent `TEXT` load + row-count verification) &rarr; **`dbt deps`** &rarr; **`dbt build`** (14 models + 69 tests) &rarr; **`dbt docs generate`**.
+Executes four stages in sequence: **`load_raw.py`** (atomic `TRUNCATE` + `COPY` `TEXT` reload preserving `staging` views; falls back to `DROP ... CASCADE` + `CREATE TABLE` only if CSV headers change) &rarr; **`dbt deps`** &rarr; **`dbt build`** (14 models + 69 tests) &rarr; **`dbt docs generate`**.
 
 To launch interactive docs locally:
 
 ```bash
 cd olist_dbt && dbt docs serve
 ```
+
+<details>
+<summary><strong>Verified back-to-back WSL run summary (<code>./run_pipeline.sh</code> &times; 2, sanitized)</strong></summary>
+
+Both consecutive runs completed with zero errors and identical row/test counts (Run 2 timings shown):
+
+- **`[1/4] load_raw.py`**: **9 / 9 tables `OK`** (`1,550,922` rows, including `1,000,163` geolocation, `112,650` order items, `99,441` orders; multiline accented review comments verified intact).
+- **`[2/4] dbt deps`**: `dbt-labs/dbt_utils 1.4.2` — up to date.
+- **`[3/4] dbt build`**: **`PASS=80 WARN=3 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=83`** in **`18.69s`** (`9` staging views + `5` mart tables + `69` tests).
+  - `assert_delivery_not_before_purchase`: `PASS` (`0.44s`)
+  - `assert_non_negative_price_and_freight`: `PASS` (`0.42s`)
+  - `warn_carrier_before_purchase`: `WARN 166` (`0.39s`)
+  - `warn_delivered_before_carrier`: `WARN 23` (`0.59s`)
+  - `warn_payment_value_non_positive`: `WARN 9` (`0.15s`)
+- **`[4/4] dbt docs generate`**: `catalog.json` written cleanly.
+
+> **Harmless `dbt-state` log note**: With `dbt-state v2.71.1` installed and PostgreSQL's `track_commit_timestamp` disabled, `dbt build` logs `could not get commit timestamp data ... Continuing without state` before executing tests normally. It does not affect any model or test result.
+
+</details>
 
 ---
 

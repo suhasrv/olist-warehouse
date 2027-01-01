@@ -17,6 +17,15 @@ if [[ -z "${DB_PASSWORD:-}" ]]; then
   exit 1
 fi
 
+# Forward DB env vars across WSL <-> Windows .exe boundary when running under WSL
+if [[ -n "${WSL_DISTRO_NAME:-}" || -n "${WSL_INTEROP:-}" ]]; then
+  for var in DB_PASSWORD DB_HOST DB_PORT DB_NAME DB_USER; do
+    if [[ -n "${!var:-}" && ":${WSLENV:-}:" != *":${var}:"* && ":${WSLENV:-}:" != *":${var}/"* ]]; then
+      export WSLENV="${WSLENV:+${WSLENV}:}${var}"
+    fi
+  done
+fi
+
 # Resolve Python and dbt (Windows Git Bash .venv/Scripts, POSIX .venv/bin, or PATH)
 if [[ -x ".venv/Scripts/python.exe" ]]; then
   PYTHON_BIN="$SCRIPT_DIR/.venv/Scripts/python.exe"

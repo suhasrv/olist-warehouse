@@ -66,25 +66,50 @@ def inspect_csv(csv_path: Path) -> tuple[list[str], int]:
 
 
 def load_csv(conn, csv_path: Path) -> tuple[str, int, int]:
-    """Atomically replace raw.<table> with the exact contents of csv_path as TEXT columns."""
+    """Atomically reload raw.<table> with the exact contents of csv_path as TEXT columns.
+
+    Uses TRUNCATE when the table already exists with identical TEXT columns so
+    dependent dbt staging views stay intact; falls back to DROP ... CASCADE +
+    CREATE TABLE on first load or if CSV headers changed.
+    """
     table_name = csv_path.stem
     columns, csv_count = inspect_csv(csv_path)
+    expected_schema = [(col, "text") for col in columns]
 
     with conn:
         with conn.cursor() as cur:
             cur.execute(
-                sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
-                    sql.Identifier(RAW_SCHEMA), sql.Identifier(table_name)
+                """
+                SELECT column_name, data_type
+                FROM information_schema.columns
+                WHERE table_schema = %s
+                  AND table_name = %s
+                ORDER BY ordinal_position
+                """,
+                (RAW_SCHEMA, table_name),
+            )
+            existing_schema = cur.fetchall()
+
+            if existing_schema == expected_schema:
+                cur.execute(
+                    sql.SQL("TRUNCATE TABLE {}.{}").format(
+                        sql.Identifier(RAW_SCHEMA), sql.Identifier(table_name)
+                    )
                 )
-            )
-            col_defs = sql.SQL(", ").join(
-                sql.SQL("{} TEXT").format(sql.Identifier(col)) for col in columns
-            )
-            cur.execute(
-                sql.SQL("CREATE TABLE {}.{} ({})").format(
-                    sql.Identifier(RAW_SCHEMA), sql.Identifier(table_name), col_defs
+            else:
+                cur.execute(
+                    sql.SQL("DROP TABLE IF EXISTS {}.{} CASCADE").format(
+                        sql.Identifier(RAW_SCHEMA), sql.Identifier(table_name)
+                    )
                 )
-            )
+                col_defs = sql.SQL(", ").join(
+                    sql.SQL("{} TEXT").format(sql.Identifier(col)) for col in columns
+                )
+                cur.execute(
+                    sql.SQL("CREATE TABLE {}.{} ({})").format(
+                        sql.Identifier(RAW_SCHEMA), sql.Identifier(table_name), col_defs
+                    )
+                )
             copy_sql = sql.SQL(
                 "COPY {}.{} ({}) FROM STDIN WITH (FORMAT csv, HEADER true, ENCODING 'UTF8')"
             ).format(
