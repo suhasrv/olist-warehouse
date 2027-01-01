@@ -142,3 +142,17 @@ Rule of thumb: **`error`** if a violation would corrupt mart metrics; **`warn`**
 Inverting both `error` test filters matches 100% of their in-scope rows, confirming neither test checks the wrong column nor mishandles `NULL`s:
 - `order_delivered_customer_date is not null and order_delivered_customer_date >= order_purchase_timestamp`: **96,476 / 96,476** non-null delivered orders (`2,965` NULLs properly ignored out of `99,441` total orders).
 - `price is not null and freight_value is not null and price >= 0 and freight_value >= 0`: **112,650 / 112,650** order items.
+
+## Performance Note (`EXPLAIN ANALYZE` + dbt-Managed Index)
+
+Benchmark query (saved with full raw plans in `sql/explain_performance.sql`): one active seller's items in November 2017 on `marts.fact_order_items` (`112,650` rows, `33 MB`), returning **117 rows (`0.10%` selectivity)**. Each timing below is the median of 3 warm runs after 1 warm-up run.
+
+| Metric | Before (no index) | After (dbt B-tree index) | Change |
+| :--- | :--- | :--- | :--- |
+| **Plan type** | `Gather` → `Parallel Seq Scan` (2 workers) | `Bitmap Heap Scan` ← `Bitmap Index Scan` | Eliminated full table scan |
+| **Execution time** (median) | `24.270 ms` (range `23.568`–`139.172 ms`) | `0.096 ms` (range `0.093`–`0.101 ms`) | **~253× faster** |
+| **Rows scanned** | `112,650` (`112,533` removed by filter) | `117` (`0` removed by filter) | **99.9% fewer rows** |
+| **Buffers (8 KB pages)** | `4,224` (`shared hit=4015 read=209`) | `104` (`4` index + `100` heap, all `hit`) | **97.5% fewer pages** |
+| **Index** | None | `btree (seller_key, order_purchase_timestamp)` (`6,848 kB`) | Managed by dbt |
+
+The composite B-tree index puts the equality predicate (`seller_key`) before the range predicate (`order_purchase_timestamp`), letting PostgreSQL jump directly to the 117 matching entries via a `Bitmap Index Scan` + `Bitmap Heap Scan` instead of scanning all 4,224 pages across parallel workers. It is declared in `olist_dbt/models/marts/fact_order_items.sql`'s `indexes` config rather than created manually, so dbt recreates it automatically every time the table is rebuilt. Even though ~24 ms is already fast on 112k rows (33 MB), cutting buffer reads by 97.5% prevents query latency from scaling linearly as a fact table grows into millions of rows — whereas full-table aggregations still rightly rely on a sequential scan.

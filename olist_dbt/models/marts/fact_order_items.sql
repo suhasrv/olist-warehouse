@@ -1,3 +1,14 @@
+{{
+    config(
+        indexes=[
+            {
+                'columns': ['seller_key', 'order_purchase_timestamp'],
+                'type': 'btree'
+            }
+        ]
+    )
+}}
+
 -- Sign convention:
 --   delivery_delay_days > 0 means delivered AFTER estimated date (late).
 --   delivery_delay_days < 0 means delivered BEFORE estimated date (early).
