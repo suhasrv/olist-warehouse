@@ -22,7 +22,11 @@ flowchart LR
     MART --> DOCS
 ```
 
-> **dbt docs lineage graph**: Run `cd olist_dbt && dbt docs serve` after `./run_pipeline.sh` to inspect the interactive DAG and column-level documentation. *(To embed a static screenshot here, save the lineage view as `docs/lineage.png` and link it below.)*
+### dbt Docs Lineage Graph
+
+![dbt Docs Lineage Graph](docs/lineage.png)
+
+*(Run `cd olist_dbt && dbt docs serve` after `./run_pipeline.sh` to explore the interactive DAG and column-level documentation.)*
 
 ## Stack
 
