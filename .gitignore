@@ -1,0 +1,16 @@
+# Raw Olist CSV data
+data/*.csv
+
+# Python virtual environment & cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local secrets / environment files
+.env
+.env.*
+
+# dbt build artifacts & packages
+olist_dbt/target/
+olist_dbt/dbt_packages/
+olist_dbt/logs/
